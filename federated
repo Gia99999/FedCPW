@@ -1,0 +1,143 @@
+import copy
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class Args:
+    num_clients = 100
+    num_classes = 10
+    frac = 0.1
+    rounds = 100
+    iid = False
+    dirichlet_alpha = 0.5
+
+def local_train(global_model, loader, args, device):
+    model = copy.deepcopy(global_model).to(device)
+    model.train()
+
+    optimizer = torch.optim.SGD(
+        model.parameters(),
+        lr=args.lr,
+        momentum=args.momentum
+    )
+    criterion = nn.CrossEntropyLoss()
+
+    for _ in range(args.local_epochs):
+        for x, y in loader:
+            x, y = x.to(device), y.to(device)
+
+            optimizer.zero_grad()
+            loss = criterion(model(x), y)
+            loss.backward()
+            optimizer.step()
+
+    return model.cpu().state_dict()
+
+
+@torch.no_grad()
+def predict(model, loader, device):
+    model.eval()
+    probs, labels = [], []
+
+    for x, y in loader:
+        logits = model(x.to(device))
+        probs.append(logits.softmax(dim=1).cpu())
+        labels.append(y.cpu())
+
+    return torch.cat(probs), torch.cat(labels)
+
+
+def evaluate(model, loader, device):
+    probs, labels = predict(model, loader, device)
+    return (probs.argmax(dim=1) == labels).float().mean().item()
+
+
+def nonconformity_score(probs):
+    raise NotImplementedError
+
+
+def conformal_prediction(cal_probs, cal_labels, ref_probs, alpha):
+    raise NotImplementedError
+
+
+def client_reliability(model, cal_loader, ref_loader, device):
+    raise NotImplementedError
+
+
+def aggregation_weights(sizes, reliability):
+    raise NotImplementedError
+
+
+def aggregate(states, weights):
+    global_state = {}
+
+    for key in states[0]:
+        if torch.is_floating_point(states[0][key]):
+            global_state[key] = sum(
+                w * state[key]
+                for w, state in zip(weights, states)
+            )
+        else:
+            global_state[key] = states[0][key].clone()
+
+    return global_state
+
+
+def fedavg(states, sizes):
+    weights = np.asarray(sizes, dtype=np.float64)
+    weights /= weights.sum()
+    return aggregate(states, weights)
+
+
+def train(client_loaders, test_loader, cal_loader=None,
+          ref_loader=None, method="fedavg"):
+
+    args = Args()
+    device = torch.device(
+        "cuda" if torch.cuda.is_available() else "cpu"
+    )
+
+    torch.manual_seed(args.seed)
+    rng = np.random.default_rng(args.seed)
+
+    global_model = CNN(args.num_classes).to(device)
+    m = max(1, int(args.frac * args.num_clients))
+
+    for t in range(args.rounds):
+        selected = rng.choice(args.num_clients, m, replace=False)
+
+        states, sizes, scores = [], [], []
+
+        for k in selected:
+            loader = client_loaders[k]
+            state = local_train(global_model, loader, args, device)
+
+            states.append(state)
+            sizes.append(len(loader.dataset))
+
+            if method == "ours":
+                model = CNN(args.num_classes).to(device)
+                model.load_state_dict(state)
+
+                score = client_reliability(
+                    model, cal_loader, ref_loader, device
+                )
+                scores.append(score)
+
+        if method == "fedavg":
+            global_state = fedavg(states, sizes)
+        elif method == "ours":
+            weights = aggregation_weights(sizes, scores)
+            global_state = aggregate(states, weights)
+        else:
+            raise ValueError(method)
+
+        global_model.load_state_dict(global_state)
+
+        acc = evaluate(global_model, test_loader, device)
+        print(f"Round {t + 1:03d} | Accuracy: {acc:.4f}")
+
+    return global_model
+  
